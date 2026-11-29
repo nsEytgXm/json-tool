@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+import curses
+import shutil
+import subprocess
+import sys
+import unicodedata
+from collections import deque
+from dataclasses import dataclass, field
+
+from json_model import ABSENT, parse, pretty, rows, tree
+
+
+class Keyboard:
+    def __init__(self, screen):
+        self.screen = screen
+        self.pending = deque()
+
+    def read(self):
+        if self.pending:
+            return self.pending.popleft()
+        key = self.screen.get_wch()
+        if key != "\x1b":
+            return key
+
+        prefix = []
+        self.screen.timeout(50)
+        try:
+            for expected in "[200~":
+                char = self.screen.get_wch()
+                prefix.append(char)
+                if char != expected:
+                    self.pending.extend(prefix)
+                    return key
+        except curses.error:
+            self.pending.extend(prefix)
+            return key
+        finally:
+            self.screen.timeout(-1)
+
+        end = "\x1b[201~"
+        chars = []
+        self.screen.keypad(False)
+        try:
+            while True:
+                char = self.screen.get_wch()
+                if not isinstance(char, str):
+                    continue
+                chars.append(char)
+                if char == "~" and chars[-len(end):] == list(end):
+                    return ("paste", "".join(chars[:-len(end)]))
+        finally:
+            self.screen.keypad(True)
+
+
+def clipboard_command(paste):
+    candidates = (
+        [("pbpaste",), ("wl-paste", "--no-newline"), ("xclip", "-selection", "clipboard", "-o")]
+        if paste else
+        [("pbcopy",), ("wl-copy",), ("xclip", "-selection", "clipboard", "-i")]
+    )
+    for command in candidates:
+        if shutil.which(command[0]):
+            return command
+    raise OSError("No clipboard command found (pbcopy, wl-clipboard, or xclip)")
+
+
+def clipboard(paste, content=None):
+    result = subprocess.run(
+        clipboard_command(paste), input=content, capture_output=True,
+        encoding="utf-8", check=True, timeout=5,
+    )
+    return result.stdout
+
+
+def char_width(char):
+    if unicodedata.category(char) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+
+
+def clip(line, width, offset=0):
+    result = []
+    column = 0
+    for char in line:
+        if unicodedata.category(char) in ("Cc", "Zl", "Zp"):
+            char = " "
+        size = char_width(char)
+        if column + size > offset + width:
+            break
+        if column >= offset:
+            if size or result:
+                result.append(char)
+        elif column + size > offset:
+            result.append(" ")
+        column += size
+    return "".join(result)
+
+
+@dataclass
+class Document:
+    text: str = ""
+    value: object = ABSENT
+
+
+@dataclass
+class View:
+    documents: tuple
+    active: int = 0
+    cursor: int = 0
+    top: int = 0
+    horizontal: int = 0
+    folded: set = field(default_factory=set)
+    lines: list = field(default_factory=list)
+
+    def refresh(self):
+        left = self.documents[0].value
+        right = self.documents[1].value if len(self.documents) == 2 else ABSENT
+        comparing = left is not ABSENT and right is not ABSENT
+        self.lines = list(rows(tree(left, right, comparing), self.folded))
+        self.cursor = min(self.cursor, len(self.lines) - 1)
+
+    def move(self, index):
+        self.cursor = max(0, min(index, len(self.lines) - 1))
+
+    def fold(self, toggle=False):
+        row = self.lines[self.cursor]
+        if not row.node.foldable:
+            return
+        path = row.node.path
+        if path in self.folded:
+            self.folded.remove(path)
+        elif toggle:
+            self.folded.add(path)
+        else:
+            return
+        self.refresh()
+        self.cursor = next(i for i, line in enumerate(self.lines) if line.node.path == path)
+
+
+class App:
+    def __init__(self, screen):
+        self.screen = screen
+        self.keyboard = Keyboard(screen)
+        self.views = (View((Document(),)), View((Document(), Document())))
+        for view in self.views:
+            view.refresh()
+        self.mode = 0
+        self.status = ""
+        self.editor = None
+
+    @property
+    def view(self):
+        return self.views[self.mode]
+
+    @property
+    def document(self):
+        return self.view.documents[self.view.active]
+
+    @property
+    def pane_name(self):
+        return ("Left", "Right")[self.view.active] if self.mode else "JSON"
+
+    def put(self, y, x, line, width, style=0, offset=0):
+        if width <= 0:
+            return
+        try:
+            self.screen.addstr(y, x, clip(line, width, offset), style)
+        except curses.error:
+            pass
+
+    def validate(self, source):
+        try:
+            value = parse(source)
+            pretty(value)
+            # Build the new view before committing, so a failed paste leaves both panes intact.
+            view = self.view
+            before = self.document.value
+            self.document.value = value
+            folded = view.folded
+            view.folded = set()
+            try:
+                view.refresh()
+            except Exception:
+                self.document.value = before
+                view.folded = folded
+                raise
+        except (ValueError, RecursionError) as error:
+            self.editor = Editor(source)
+            self.status = f"JSON error · {error}"
+            return
+        self.document.text = source
+        self.editor = None
+        self.view.cursor = self.view.top = self.view.horizontal = 0
+        self.status = f"{self.pane_name} formatted"
+        if self.mode and all(doc.value is not ABSENT for doc in self.view.documents):
+            comparison = "Differences found" if self.view.lines[0].node.changed else "JSON matches"
+            self.status += f" · {comparison}"
+
+    def paste(self):
+        try:
+            source = clipboard(True)
+        except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+            self.status = f"Clipboard error · {error}"
+            return
+        if self.editor is None:
+            self.validate(source)
+        else:
+            self.editor.insert(source)
+            self.status = ""
+
+    def copy(self):
+        if self.document.value is ABSENT:
+            self.status = f"Paste JSON into {self.pane_name} first"
+            return
+        content = pretty(self.document.value)
+        try:
+            clipboard(False, content)
+        except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+            self.status = f"Clipboard error · {error}"
+            return
+        self.status = f"Copied {self.pane_name} · {content.count(chr(10)) + 1:,} lines"
+
+    def show_view(self, height, width):
+        view = self.view
+        body = height - 6
+        view.top = max(0, min(view.top, view.cursor), view.cursor - body + 1)
+        if self.mode:
+            middle = (width - 3) // 2
+            self.put(2, 0, " LEFT " + ("· paste target" if view.active == 0 else ""),
+                     middle, curses.A_REVERSE if view.active == 0 else curses.A_BOLD)
+            self.put(2, middle + 3, " RIGHT " + ("· paste target" if view.active == 1 else ""),
+                     width - middle - 3, curses.A_REVERSE if view.active == 1 else curses.A_BOLD)
+        else:
+            self.put(2, 0, " FORMATTED JSON", width, curses.A_BOLD)
+
+        for index, row in enumerate(view.lines[view.top:view.top + body], view.top):
+            y = 3 + index - view.top
+            style = curses.A_REVERSE if index == view.cursor else 0
+            fold = " "
+            if row.node.foldable and not row.closing:
+                fold = "▸" if row.node.path in view.folded else "▾"
+            if self.mode:
+                change = row.marker
+                self.put(y, 0, fold + " ", 2, style)
+                left_style = style | (curses.color_pair(1) if change in "-~" and curses.has_colors() else 0)
+                right_style = style | (curses.color_pair(2) if change in "+~" and curses.has_colors() else 0)
+                self.put(y, 2, row.left, middle - 2, left_style, view.horizontal)
+                self.put(y, middle, f" {change if change != ' ' else '│'} ", 3, style)
+                self.put(y, middle + 3, row.right, width - middle - 4, right_style, view.horizontal)
+            else:
+                self.put(y, 0, fold + " ", 2, style)
+                self.put(y, 2, row.left, width - 3, style, view.horizontal)
+
+        if self.document.value is ABSENT:
+            self.put(height - 3, 0, f"Paste into {self.pane_name} using your terminal's paste shortcut or v.", width - 1)
+        elif self.mode:
+            self.put(height - 3, 0, "Tab switch side   n/N next/previous change   + added  - removed  ~ changed", width - 1)
+        self.put(height - 2, 0, self.status, width - 1, curses.A_BOLD)
+        self.put(height - 1, 0, "1 Format  2 Compare  e Edit  v Paste  c Copy  Space Fold  ↑↓←→ Scroll  q Quit", width - 1)
+
+    def show_editor(self, height, width):
+        editor = self.editor
+        parts = editor.text.split("\n")
+        line, column = editor.position()
+        body = height - 5
+        editor.top = max(0, min(editor.top, line), line - body + 1)
+        visual_column = sum(map(char_width, parts[line][:column]))
+        editor.horizontal = max(0, min(editor.horizontal, visual_column), visual_column - width + 2)
+        self.put(2, 0, f" EDIT {self.pane_name.upper()}", width, curses.A_REVERSE)
+        for y, part in enumerate(parts[editor.top:editor.top + body], 3):
+            self.put(y, 0, part, width - 1, offset=editor.horizontal)
+        self.put(height - 2, 0, self.status, width - 1, curses.A_BOLD)
+        self.put(height - 1, 0, "Ctrl+S Apply  Ctrl+V Paste  Ctrl+U Clear  Esc Cancel", width - 1)
+        self.screen.move(3 + line - editor.top, visual_column - editor.horizontal)
+
+    def draw(self):
+        self.screen.erase()
+        height, width = self.screen.getmaxyx()
+        editing = self.editor is not None and height >= 9 and width >= 30
+        try:
+            curses.curs_set(int(editing))
+        except curses.error:
+            pass
+        if height < 9 or width < 30:
+            self.put(0, 0, "Enlarge terminal · q quit", width - 1)
+        else:
+            heading = "JSON TOOL   /   " + ("COMPARE" if self.mode else "FORMAT")
+            self.put(0, 0, heading, width - 1, curses.A_BOLD)
+            if editing:
+                self.show_editor(height, width)
+            else:
+                self.show_view(height, width)
+        self.screen.refresh()
+
+    def run(self):
+        while True:
+            self.draw()
+            key = self.keyboard.read()
+            if key == curses.KEY_RESIZE:
+                continue
+            if self.editor is not None:
+                if key == "\x13":
+                    self.validate(self.editor.text)
+                elif key == "\x1b":
+                    self.editor = None
+                    self.status = "Edit cancelled"
+                elif key == "\x16":
+                    self.paste()
+                else:
+                    self.editor.handle(key)
+                continue
+
+            view = self.view
+            if key in ("q", "\x04"):
+                return
+            if key in ("1", "2"):
+                self.mode = int(key) - 1
+                self.status = ""
+            elif key == "\t" and self.mode:
+                view.active = 1 - view.active
+                self.status = ""
+            elif key in ("e", "\n", "\r"):
+                self.editor = Editor(self.document.text)
+                self.status = ""
+            elif isinstance(key, tuple):
+                self.validate(key[1])
+            elif key in ("v", "\x16"):
+                self.paste()
+            elif key in ("c", "\x03"):
+                self.copy()
+            elif key == " ":
+                view.fold(toggle=True)
+            elif key == curses.KEY_UP:
+                view.move(view.cursor - 1)
+            elif key == curses.KEY_DOWN:
+                view.move(view.cursor + 1)
+            elif key == curses.KEY_HOME:
+                view.move(0)
+            elif key == curses.KEY_END:
+                view.move(len(view.lines) - 1)
+            elif key in (curses.KEY_PPAGE, curses.KEY_NPAGE):
+                step = max(1, self.screen.getmaxyx()[0] - 7)
+                view.move(view.cursor + (step if key == curses.KEY_NPAGE else -step))
+            elif key == curses.KEY_LEFT:
+                view.horizontal = max(0, view.horizontal - 8)
+            elif key == curses.KEY_RIGHT:
+                view.horizontal += 8
+            elif key in ("n", "N") and self.mode:
+                self.jump_change(key == "n")
+
+    def jump_change(self, forward):
+        view = self.view
+        candidates = range(view.cursor + 1, len(view.lines)) if forward else range(view.cursor - 1, -1, -1)
+        for index in candidates:
+            row = view.lines[index]
+            if row.marker == " " or row.closing:
+                continue
+            view.move(index)
+            self.status = ""
+            return
+        self.status = "No further changes" if forward else "No earlier changes"
+
+
+@dataclass
+class Editor:
+    text: str
+    cursor: int = 0
+    top: int = 0
+    horizontal: int = 0
+
+    def position(self):
+        return self.text.count("\n", 0, self.cursor), self.cursor - self.text.rfind("\n", 0, self.cursor) - 1
+
+    def insert(self, value):
+        value = value.replace("\r\n", "\n").replace("\r", "\n")
+        self.text = self.text[:self.cursor] + value + self.text[self.cursor:]
+        self.cursor += len(value)
+
+    def handle(self, key):
+        if isinstance(key, tuple):
+            self.insert(key[1])
+        elif key == "\x15":
+            self.text = ""
+            self.cursor = 0
+        elif key in (curses.KEY_BACKSPACE, "\x7f", "\b") and self.cursor:
+            self.text = self.text[:self.cursor - 1] + self.text[self.cursor:]
+            self.cursor -= 1
+        elif key == curses.KEY_DC:
+            self.text = self.text[:self.cursor] + self.text[self.cursor + 1:]
+        elif key == curses.KEY_LEFT:
+            self.cursor = max(0, self.cursor - 1)
+        elif key == curses.KEY_RIGHT:
+            self.cursor = min(len(self.text), self.cursor + 1)
+        elif key in (curses.KEY_HOME, curses.KEY_END, curses.KEY_UP, curses.KEY_DOWN):
+            parts = self.text.split("\n")
+            line, column = self.position()
+            if key == curses.KEY_HOME:
+                column = 0
+            elif key == curses.KEY_END:
+                column = len(parts[line])
+            elif key == curses.KEY_UP:
+                line = max(0, line - 1)
+            else:
+                line = min(len(parts) - 1, line + 1)
+            self.cursor = sum(len(part) + 1 for part in parts[:line]) + min(column, len(parts[line]))
+        elif key in ("\n", "\r", curses.KEY_ENTER):
+            self.insert("\n")
+        elif isinstance(key, str) and key.isprintable():
+            self.insert(key)
+
+
+def main(screen):
+    curses.raw()
+    curses.set_escdelay(25)
+    if curses.has_colors():
+        curses.start_color()
+        try:
+            curses.use_default_colors()
+            background = -1
+        except curses.error:
+            background = curses.COLOR_BLACK
+        curses.init_pair(1, curses.COLOR_RED, background)
+        curses.init_pair(2, curses.COLOR_GREEN, background)
+    sys.stdout.write("\x1b[?2004h")
+    sys.stdout.flush()
+    try:
+        App(screen).run()
+    finally:
+        sys.stdout.write("\x1b[?2004l")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        sys.exit("Run json-tool in an interactive terminal.")
+    curses.wrapper(main)

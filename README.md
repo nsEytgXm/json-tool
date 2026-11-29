@@ -5,7 +5,8 @@ A terminal app for formatting and comparing JSON. It uses Python 3.10 or later a
 ## Install
 
 ```sh
-cd /Users/liemhindrasanjaya/project/json-tool
+git clone https://github.com/nsEytgXm/json-tool.git
+cd json-tool
 ./install.sh
 json-tool
 ```
@@ -46,4 +47,3 @@ The comparison aligns object keys regardless of order. It keeps array order and 
 A failed paste opens the editor with the input and the error. The app also accepts a JSON object or array wrapped in a JSON string, such as `"{\"enabled\":true}"`.
 
 Clipboard shortcuts use the built-in macOS clipboard commands. On Linux, they use `wl-clipboard` or `xclip` if installed.
-# json-tool
