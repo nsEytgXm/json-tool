@@ -145,7 +145,7 @@ class App:
         for view in self.views:
             view.refresh()
         self.mode = 0
-        self.status = ""
+        self.set_status()
         self.editor = None
 
     @property
@@ -168,6 +168,16 @@ class App:
         except curses.error:
             pass
 
+    def set_status(self, message="", *, error=False):
+        self.status = message
+        self.status_is_error = error
+
+    def show_status(self, height, width):
+        style = curses.A_BOLD
+        if self.status_is_error and curses.has_colors():
+            style |= curses.color_pair(1)
+        self.put(height - 2, 0, self.status, width - 1, style)
+
     def validate(self, source):
         try:
             value = parse(source)
@@ -185,40 +195,48 @@ class App:
                 view.folded = folded
                 raise
         except (ValueError, RecursionError) as error:
-            self.editor = Editor(source)
-            self.status = f"JSON error · {error}"
+            self.set_status(f"JSON error · {error}", error=True)
             return
         self.document.text = source
         self.editor = None
         self.view.cursor = self.view.top = self.view.horizontal = 0
-        self.status = f"{self.pane_name} formatted"
+        status = f"{self.pane_name} formatted"
         if self.mode and all(doc.value is not ABSENT for doc in self.view.documents):
             comparison = "Differences found" if self.view.lines[0].node.changed else "JSON matches"
-            self.status += f" · {comparison}"
+            status += f" · {comparison}"
+        self.set_status(status)
 
     def paste(self):
         try:
             source = clipboard(True)
         except (OSError, subprocess.SubprocessError, UnicodeError) as error:
-            self.status = f"Clipboard error · {error}"
+            self.set_status(f"Clipboard error · {error}", error=True)
             return
+        self.paste_source(source)
+
+    def paste_source(self, source):
         if self.editor is None:
             self.validate(source)
-        else:
-            self.editor.insert(source)
-            self.status = ""
+            return
+        try:
+            parse(source)
+        except (ValueError, RecursionError) as error:
+            self.set_status(f"JSON error · {error}", error=True)
+            return
+        self.editor.insert(source)
+        self.set_status()
 
     def copy(self):
         if self.document.value is ABSENT:
-            self.status = f"Paste JSON into {self.pane_name} first"
+            self.set_status(f"Paste JSON into {self.pane_name} first")
             return
         content = pretty(self.document.value)
         try:
             clipboard(False, content)
         except (OSError, subprocess.SubprocessError, UnicodeError) as error:
-            self.status = f"Clipboard error · {error}"
+            self.set_status(f"Clipboard error · {error}", error=True)
             return
-        self.status = f"Copied {self.pane_name} · {content.count(chr(10)) + 1:,} lines"
+        self.set_status(f"Copied {self.pane_name} · {content.count(chr(10)) + 1:,} lines")
 
     def show_view(self, height, width):
         view = self.view
@@ -255,7 +273,7 @@ class App:
             self.put(height - 3, 0, f"Paste into {self.pane_name} using your terminal's paste shortcut or v.", width - 1)
         elif self.mode:
             self.put(height - 3, 0, "Tab switch side   n/N next/previous change   + added  - removed  ~ changed", width - 1)
-        self.put(height - 2, 0, self.status, width - 1, curses.A_BOLD)
+        self.show_status(height, width)
         self.put(height - 1, 0, "1 Format  2 Compare  e Edit  v Paste  c Copy  Space Fold  ↑↓←→ Scroll  q Quit", width - 1)
 
     def show_editor(self, height, width):
@@ -269,7 +287,7 @@ class App:
         self.put(2, 0, f" EDIT {self.pane_name.upper()}", width, curses.A_REVERSE)
         for y, part in enumerate(parts[editor.top:editor.top + body], 3):
             self.put(y, 0, part, width - 1, offset=editor.horizontal)
-        self.put(height - 2, 0, self.status, width - 1, curses.A_BOLD)
+        self.show_status(height, width)
         self.put(height - 1, 0, "Ctrl+S Apply  Ctrl+V Paste  Ctrl+U Clear  Esc Cancel", width - 1)
         self.screen.move(3 + line - editor.top, visual_column - editor.horizontal)
 
@@ -298,12 +316,15 @@ class App:
             key = self.keyboard.read()
             if key == curses.KEY_RESIZE:
                 continue
+            if isinstance(key, tuple):
+                self.paste_source(key[1])
+                continue
             if self.editor is not None:
                 if key == "\x13":
                     self.validate(self.editor.text)
                 elif key == "\x1b":
                     self.editor = None
-                    self.status = "Edit cancelled"
+                    self.set_status("Edit cancelled")
                 elif key == "\x16":
                     self.paste()
                 else:
@@ -315,15 +336,13 @@ class App:
                 return
             if key in ("1", "2"):
                 self.mode = int(key) - 1
-                self.status = ""
+                self.set_status()
             elif key == "\t" and self.mode:
                 view.active = 1 - view.active
-                self.status = ""
+                self.set_status()
             elif key in ("e", "\n", "\r"):
                 self.editor = Editor(self.document.text)
-                self.status = ""
-            elif isinstance(key, tuple):
-                self.validate(key[1])
+                self.set_status()
             elif key in ("v", "\x16"):
                 self.paste()
             elif key in ("c", "\x03"):
@@ -356,9 +375,9 @@ class App:
             if row.marker == " " or row.closing:
                 continue
             view.move(index)
-            self.status = ""
+            self.set_status()
             return
-        self.status = "No further changes" if forward else "No earlier changes"
+        self.set_status("No further changes" if forward else "No earlier changes")
 
 
 @dataclass
@@ -377,9 +396,7 @@ class Editor:
         self.cursor += len(value)
 
     def handle(self, key):
-        if isinstance(key, tuple):
-            self.insert(key[1])
-        elif key == "\x15":
+        if key == "\x15":
             self.text = ""
             self.cursor = 0
         elif key in (curses.KEY_BACKSPACE, "\x7f", "\b") and self.cursor:

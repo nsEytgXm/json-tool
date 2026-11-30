@@ -44,6 +44,6 @@ The comparison aligns object keys regardless of order. It keeps array order and 
 | Esc | Cancel the edit |
 | q | Quit from the result view |
 
-A failed paste opens the editor with the input and the error. The app also accepts a JSON object or array wrapped in a JSON string, such as `"{\"enabled\":true}"`.
+Invalid JSON is rejected on paste. The app shows the reason in red and keeps the current document or editor text intact. The app also accepts a JSON object or array wrapped in a JSON string, such as `"{\"enabled\":true}"`.
 
 Clipboard shortcuts use the built-in macOS clipboard commands. On Linux, they use `wl-clipboard` or `xclip` if installed.
